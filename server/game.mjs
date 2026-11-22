@@ -5,6 +5,8 @@ import { createHash, createHmac, randomBytes } from 'node:crypto';
 // content with answers lives only on the server (game-content/), the client gets a step only when it is unlocked
 const gradeUrl = existsSync(new URL('./game-content/grade.js', import.meta.url)) ? './game-content/grade.js' : '../web/game/content/grade.js';
 const { gradeStep, itemErrors } = await import(gradeUrl);
+const BCLIENTS = (await import('./game-content/battle-clients.js')).default; // fallback clients for battles
+const BPOOL = await import('./game-content/battle-pool.js'), BANK = await import('./game-content/battle-bank.js');
 const OPS = {};
 for (const n of [1, 2, 3, 4, 5, 6]) { const f = new URL(`./game-content/op${n}.js`, import.meta.url); if (existsSync(f)) OPS[n] = (await import(f.href)).default; }
 // cosmetic avatar frame bought in the shop: shown to everyone unless the owner took it off
@@ -91,7 +93,7 @@ function view(p, tz) {
   const dow = (new Date(t * 864e5).getUTCDay() + 6) % 7; // 0 = Monday
   const week = [...Array(7)].map((_, i) => { const d = dstr(t - dow + i); return p.days[d] || (d === today ? 'today' : ''); });
   const r = rankOf(p.xp);
-  return { name: p.name, xp: p.xp, ...r, weekXp: weekXp(p), bt: p.bt || { win: 0, draw: 0, lose: 0 }, leagues: RANKS.map(([xp, t]) => ({ xp, t })), balance: p.xp - (p.spent || 0), bought: (p.bought || []).slice(-20), shop: SHOP.map(({ id, t, p: price }) => ({ id, t, p: price })), trainedToday: p.train?.last === today, trainings: p.train?.n || 0,
+  return { name: p.name, xp: p.xp, ...r, weekXp: weekXp(p), bt: p.bt || { win: 0, draw: 0, lose: 0 }, leagues: RANKS.map(([xp, t]) => ({ xp, t })), balance: p.xp - (p.spent || 0) - Object.values(p.hold || {}).reduce((a, x) => a + (+x || 0), 0), bought: (p.bought || []).slice(-20), shop: SHOP.map(({ id, t, p: price }) => ({ id, t, p: price })), trainedToday: p.train?.last === today, trainings: p.train?.n || 0,
     streak: alive ? p.streak.count : 0, best: p.streak.best || 0, freeze: p.freeze, stars: p.stars, today, week,
     badges: BADGES.map(b => ({ ...b, on: p.badges.includes(b.id) })), ops: Object.keys(OPS).map(Number), briefed: [1, 2, 3, 4, 5, 6].filter(n => briefed(p, n)), lectures: Object.keys(LECTURES).map(Number), open: [1, 2, 3, 4, 5, 6].filter(n => opOpen(p, n)) };
 }
@@ -203,16 +205,16 @@ export function gameRoutes({ db, gpt, clip, aiQuota, aiExempt = () => false, ext
       result: resultFor(bt, key), noShow: !!bt.noShow, xp: bt.st === 'done' ? BATTLE_XP[resultFor(bt, key)] : 0, items: withItems && !my && bt.st === 'open' ? bt.items : undefined }; };
   const myBattles = async (u, raw) => {
     const r = await db.get('stand_kv', { k: 'gbi:' + u.key }); if (!r?.ids?.length) return [];
-    const bts = (await Promise.all(r.ids.map(id => db.get('stand_kv', { k: 'gbt:' + id })))).filter(Boolean).map(expire);
+    const bts = (await Promise.all(r.ids.map(id => db.get('stand_kv', { k: 'gbt:' + id })))).filter(Boolean);
     const all = await players(); const lg = new Map(all.map(x => [x.pid, x.league]));
-    return bts.map(bt => { const x = pub(bt, u.key); x.opp.league = lg.get(x.opp.pid) ?? 0; return x; });
+    return Promise.all(bts.map(async bt => { let x; if (bt.v === 2) { const [sa, sb] = await sides(bt); x = pub2(bt, sa, sb, u.key); } else x = pub(expire(bt), u.key); x.opp.league = lg.get(x.opp.pid) ?? 0; return x; }));
   };
   // XP for finished battles is collected by each player on their own profile (nobody writes someone else's progress)
   const claimBattles = async (u, p) => {
     const r = await db.get('stand_kv', { k: 'gbi:' + u.key }); if (!r?.ids?.length) return 0;
     p.bclaim ||= []; let got = 0;
     for (const id of r.ids) {
-      if (p.bclaim.includes(id)) continue; const bt = await db.get('stand_kv', { k: 'gbt:' + id }); if (!bt) continue; expire(bt);
+      if (p.bclaim.includes(id)) continue; const bt = await db.get('stand_kv', { k: 'gbt:' + id }); if (!bt || bt.v === 2) continue; expire(bt);
       if (bt.st !== 'done') continue; const res = resultFor(bt, u.key); const xp = BATTLE_XP[res] || 0;
       if (res === 'lose' && bt.noShow) continue;
       got += xp; p.bclaim = [id, ...p.bclaim].slice(0, 60);
@@ -229,12 +231,164 @@ export function gameRoutes({ db, gpt, clip, aiQuota, aiExempt = () => false, ext
     for (let i = pool.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [pool[i], pool[j]] = [pool[j], pool[i]]; }
     return pool.slice(0, 6).map(strip);
   };
+
+  // ---------- battles v2: personal async challenges with a stake; rounds from the pool + «Допрос клиента» as the final ----------
+  // gbt:<id> (the battle) changes only on accept/decline/cancel; each player writes only their own side record gbp:<id>:<a|b>
+  // and their own profile (stake on hold, payout at claim), so nobody ever writes someone else's progress. Status is derived on read.
+  const B2 = { acceptMs: 24 * 3600e3, playMs: 48 * 3600e3, maxOut: 5, maxQ: 6, minStake: 10, xp: { win: 20, draw: 10, lose: 5, tech: 10 } };
+  const heldOf = p => Object.values(p.hold || {}).reduce((a, x) => a + (+x || 0), 0);
+  const balOf = p => p.xp - (p.spent || 0) - heldOf(p);
+  const sideKey = (id, s) => `gbp:${id}:${s}`;
+  const sides = async bt => bt.v === 2 ? Promise.all(['a', 'b'].map(s => db.get('stand_kv', { k: sideKey(bt.id, s) }))) : [null, null];
+  const NR = bt => bt.set?.rounds?.length || 3;
+  const tot = s => Object.values(s?.r || {}).reduce((a, x) => a + (x?.at ? x.pts || 0 : 0), 0);
+  const nDone = s => Object.values(s?.r || {}).filter(x => x?.at).length;
+  const derive = (bt, sa, sb) => {
+    const now = Date.now(), o = { st: bt.st }, n = NR(bt);
+    if (bt.st === 'pending' && now > bt.acceptBy) o.st = 'expired';
+    if (bt.st === 'open') {
+      const fa = nDone(sa) === n, fb = nDone(sb) === n;
+      if (fa && fb) o.st = 'done';
+      else if (now > bt.playBy) { if (fa || fb) { o.st = 'done'; o.tech = fa ? 'a' : 'b'; } else o.st = 'expired'; } // nobody finished: cancelled, stakes back
+    }
+    if (o.st === 'done') { o.ta = tot(sa); o.tb = tot(sb); o.win = o.tech || (o.ta > o.tb ? 'a' : o.tb > o.ta ? 'b' : 'draw'); o.doneAt = o.tech ? bt.playBy : Math.max(sa?.done || 0, sb?.done || 0); }
+    return o;
+  };
+  const res2 = (d, mineA) => d.st !== 'done' ? '' : d.win === 'draw' ? 'draw' : (d.win === 'a') === mineA ? 'win' : 'lose';
+  // what one side gets or loses: base reward + the opponent's stake (or minus own); a no-show also loses as much opyt as the winner scored
+  const payout = (bt, d, mineA) => { const r = res2(d, mineA); if (!r) return { r, xp: 0, stake: 0, penalty: 0 };
+    if (d.tech) return r === 'win' ? { r, xp: B2.xp.tech, stake: bt.stake, penalty: 0 } : { r, xp: 0, stake: -bt.stake, penalty: -(mineA ? d.tb : d.ta) };
+    return { r, xp: B2.xp[r], stake: r === 'win' ? bt.stake : r === 'lose' ? -bt.stake : 0, penalty: 0 }; };
+  const sidePub = (bt, s) => ({ total: tot(s), rounds: nDone(s), r: (bt.set?.rounds || []).map((_, i) => { const x = s?.r?.[i]; return x?.at ? { pts: x.pts, ...(x.d || {}) } : null; }) });
+  const pub2 = (bt, sa, sb, key) => {
+    const mineA = bt.a === key, d = derive(bt, sa, sb), my = mineA ? sa : sb, op = mineA ? sb : sa;
+    return { v: 2, id: bt.id, role: mineA ? 'from' : 'to', status: d.st, at: bt.at, acceptBy: bt.acceptBy, playBy: bt.playBy || 0, now: Date.now(), stake: bt.stake,
+      rounds: (bt.set?.rounds || []).map(r => ({ kind: r.kind, title: BPOOL.TITLES[r.kind] || r.kind, about: BPOOL.ABOUT?.[r.kind] || '' })), my: sidePub(bt, my),
+      opp: { pid: pidOf(mineA ? bt.b : bt.a), name: mineA ? bt.bn : bt.an, rounds: nDone(op), played: nDone(op) === NR(bt), ...(d.st === 'done' ? { score: sidePub(bt, op) } : {}) },
+      result: res2(d, mineA), tech: !!d.tech, pay: payout(bt, d, mineA) };
+  };
+  const shuffle = a => { a = a.slice(); for (let i = a.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [a[i], a[j]] = [a[j], a[i]]; } return a; };
+  const rnd = a => a[Math.floor(Math.random() * a.length)];
+  const cap = s => s.charAt(0).toUpperCase() + s.slice(1);
+  const DAYS_V = ['в понедельник', 'во вторник', 'в среду', 'в четверг', 'в пятницу', 'в субботу', 'в воскресенье'];
+  // repeated answers: 3-word shingles against the player's own recent battle texts
+  const shingles = t => { const w = String(t || '').toLowerCase().replace(/ё/g, 'е').match(/[а-яa-z0-9]+/g) || []; const s = new Set(); for (let i = 0; i + 2 < w.length; i++) s.add(w.slice(i, i + 3).join(' ')); return s; };
+  const canned = (p, text) => { const a = shingles(text); if (a.size < 4) return 0; let best = 0;
+    for (const old of p.btxt || []) { const b = shingles(old); let x = 0; a.forEach(s => { if (b.has(s)) x++; }); best = Math.max(best, x / Math.min(a.size, b.size || 1)); } return best; };
+  const remember = (p, text) => { if (String(text || '').trim().length > 15) p.btxt = [clip(text, 400), ...(p.btxt || [])].slice(0, 12); };
+  const aiScore = async (system, text, mt = 300) => { const j = await askJson(system, [{ role: 'user', text }], { temperature: 0.2, maxTokens: mt }, j => j && Number.isFinite(+j.score));
+    return j ? { score: Math.max(0, Math.min(10, Math.round(+j.score))), verdict: cap(clip(String(j.verdict || ''), 300)), reply: cap(clip(String(j.reply || ''), 400)) } : { score: 0, verdict: 'Судья не ответил, за этот ответ баллов нет.', reply: '' }; };
+  const GENERIC = ' Если ответ звучит как общая заготовка и не опирается на этого клиента и его ситуацию, ставь не выше 3.';
+  // round types: pick (task stored with the battle, identical for both), view (what the player sees, no keys), score (0–20, may use AI)
+  const ROUND_KINDS = {
+    format: { ai: true, pick: (nz) => { const n = nz(); const g = rnd(BANK.GOALS); return { niche: cap(n.biz), goal: cap(g.g), options: BANK.FORMATS, best: g.best, ok: g.ok, nid: n.id }; },
+      view: t => ({ niche: t.niche, goal: t.goal, options: t.options }), text: a => a?.reason,
+      score: async (t, a) => { const ch = +a?.choice; const reason = clip(String(a?.reason || ''), 400).trim();
+        const base = ch === t.best ? 12 : (t.ok || []).includes(ch) ? 6 : 0;
+        const ai = reason.length >= 10 ? await aiScore(`Ты наставник SMM-школы. Ниша: «${t.niche}». Цель: «${t.goal}». Ученик выбрал формат «${t.options[ch] || '—'}» и объяснил выбор. Оцени объяснение от 0 до 10: связано ли оно с целью и нишей, есть ли конкретный довод, а не общие слова. Если формат выбран неудачно, но довод честный и по делу, ставь не выше 5.${GENERIC} Верни строго JSON без текста вокруг: {"score":N,"verdict":"одно короткое предложение ученику на «вы»"}`, reason) : { score: 0, verdict: 'Объяснения нет, поэтому баллы только за выбор.' };
+        return { ai: Math.round(shortCap(reason, ai.score) * 0.8), pts: base, d: { choice: ch, pick: t.options[ch] || '', best: t.options[t.best], hit: ch === t.best ? 'best' : base ? 'ok' : 'miss', reason, verdict: ai.verdict } }; } },
+    plan: { pick: (nz) => { const n = nz(); const D = rnd([3, 4, 5]), ev = BANK.EVENTS[n.id] || 'день открытых дверей';
+        const ideas = [{ t: `Анонс: ${ev}`, day: D - 3 }, { t: `Напоминание: завтра ${ev}`, day: D - 1 }, { t: 'Сторис прямо с события', day: D }, { t: 'Итоги и фото с события', day: D + 1 }];
+        const free = [0, 1, 2, 3, 4, 5, 6].filter(x => !ideas.some(i => i.day === x)); const fil = shuffle(BANK.FILLERS).slice(0, 3); fil.forEach((f, i) => ideas.push({ t: f, day: free[i] }));
+        const brief = `${cap(ev)} пройдёт ${DAYS_V[D]}, сторис снимаем прямо там. Анонс за 3 дня, напоминание накануне, итоги на следующий день. ${fil.map((f, i) => `«${f}» ${DAYS_V[free[i]]}`).join(', ')}.`;
+        return { client: cap(n.biz), brief, ideas, order: shuffle(ideas.map((_, i) => i)), nid: n.id }; },
+      view: t => ({ client: t.client, brief: t.brief, ideas: t.order.map(i => t.ideas[i].t), limit: 60 }),
+      score: async (t, a, sec) => { const days = Array.isArray(a?.days) ? a.days : []; const ok = t.order.filter((ix, k) => +days[k] === t.ideas[ix].day).length;
+        const late = Math.max(0, Math.ceil((sec - 65) / 10)); return { pts: Math.max(0, Math.round(20 * ok / t.ideas.length) - late), d: { ok, n: t.ideas.length, sec: Math.round(sec), late } }; } },
+    pitch: { ai: true, pick: (nz) => { const n = nz(); const g = n.f ? 'f' : 'm'; return { name: rnd(BANK.NAMES[g]), role: `владел${g === 'f' ? 'ица' : 'ец'}: ${n.biz}`, doubt: rnd(BANK.OBJECTIONS).replace('{biz}', n.biz).replace(/\((а)\)/g, g === 'f' ? '$1' : ''), voice: rnd(BANK.VOICE[g]), nid: n.id }; },
+      view: t => ({ name: t.name, role: t.role, doubt: t.doubt, limit: 30 }), text: a => a?.text,
+      score: async (t, a, sec) => { const text = clip(String(a?.text || ''), 900).trim(); if (text.length < 5) return { pts: 0, ai: 0, d: { text, verdict: 'Питча не было.', reply: '' } };
+        const ai = await aiScore(`Ты ${t.name}, ${t.role}. Ты сомневаешься, что тебе нужен SMM: «${t.doubt}». SMM-специалист за 30 секунд пытается тебя убедить. Оцени его питч от 0 до 10: отвечает ли он на твоё сомнение, есть ли понятная выгода для твоего бизнеса, конкретика (цифры, пример, как измерить результат), уверенный и вежливый тон. Пустые обещания и общие слова — не выше 3.${GENERIC}
+Верни строго JSON без текста вокруг: {"score":N,"reply":"твой ответ специалисту от первого лица, 1–2 предложения: убедил он тебя или нет","verdict":"одно-два коротких предложения специалисту на «вы» от судьи: что сработало и чего не хватило"}`, text, 350);
+        const late = Math.max(0, Math.ceil((sec - 75) / 5)); return { ai: Math.max(0, shortCap(text, ai.score) * 2 - late), pts: 0, d: { text, reply: ai.reply, verdict: ai.verdict, sec: Math.round(sec), late } }; } },
+  };
+  // a one-liner can't be a strong answer, whatever the model says: under 8 words caps at 2, under 15 at 5 (of 10)
+  const shortCap = (txt, sc) => { const w = String(txt || '').split(/\s+/).filter(Boolean).length; return Math.min(sc, w < 8 ? 2 : w < 15 ? 5 : 10); };
+  const TOPIC_META = { goal: ['Цель', 'Узнайте, какой результат нужен на самом деле.'], aud: ['Покупатели', 'Спросите, кто клиенты и что для них важно.'], diff: ['Отличие', 'Узнайте, чем бизнес лучше соседей.'],
+    offer: ['Предложение', 'Спросите про цены и готовность к акции.'], lim: ['Бюджет и сроки', 'Уточните бюджет, сроки и кто отвечает на сообщения.'] };
+  const RULES = 'К тебе пришёл SMM-специалист собирать бриф. Ты НЕ специалист по SMM и не ассистент: не давай советов по продвижению, не составляй бриф, не говори, что ты ИИ. Отвечай живо, разговорно, своими словами, от первого лица, 1–3 коротких предложения, только на то, о чём спросили. Не выдавай несколько тем сразу. На расплывчатый вопрос отвечай расплывчато или переспроси.';
+  const esc = s => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const personaOf = c => `${c.who} ${RULES}\nФакты, которые раскрываешь только на прямой вопрос:\n${c.topics.map(t => `- ${t.id}: ${t.fact}`).join('\n')}\nВерни строго JSON без текста вокруг: {"reply":"твой ответ","covered":["…"]}, где covered — коды фактов из списка ${c.topics.map(t => t.id).join(', ')}, которые ты раскрыл(а) в этом ответе.`;
+  // a fresh AI client for «Допрос» from bank parts (niche, character, budget, hidden detail); the static clients are the fallback
+  const genClient = async (n) => {
+    const g = n.f ? 'f' : 'm', name = rnd(BANK.NAMES[g]), ch = rnd(BANK.CHARACTERS), budget = rnd(BANK.BUDGETS), tw = rnd(BANK.TWISTS);
+    try {
+      const j = await askJson(`Придумай клиента для учебного допроса SMM-специалиста. Город Иваново. Бизнес: ${n.biz}. Владел${g === 'f' ? 'ица' : 'ец'}: ${name} (пол ${g === 'f' ? 'женский' : 'мужской'}, все глаголы в этом роде). Характер: ${ch}. Бюджет на продвижение: ${budget}. Скрытая деталь: ${tw}.
+Верни строго JSON без текста вокруг: {"title":"название бизнеса в ёлочках","place":"улица и часы работы","greet":"первая реплика клиента от первого лица, на «вы», с заглавной буквы, 1–2 предложения, расплывчатая просьба про соцсети, без цифр","facts":{"goal":"…","aud":"…","diff":"…","offer":"…","lim":"…"},"kw":{"goal":["…"],"aud":["…"],"diff":["…"],"offer":["…"],"lim":["…"]}}
+Факты конкретные, с цифрами, временем, ценами, во втором лице («хочешь…», «у тебя…»). goal — настоящая цель с учётом скрытой детали; aud — кто клиенты; diff — чем лучше соседей; offer — цены и на какую акцию готов(а); lim — бюджет ${budget}, сроки и кто отвечает на сообщения. kw — 2–3 приметы каждого факта: числа, цены, время или редкие слова (не общие слова вроде «клиенты», «соцсети», «кофе»).`,
+        [{ role: 'user', text: 'Создай клиента.' }], { temperature: 0.9, maxTokens: 900 }, j => j && j.facts && ['goal', 'aud', 'diff', 'offer', 'lim'].every(k => String(j.facts[k] || '').length > 8));
+      if (!j) throw new Error('no client');
+      const topics = Object.entries(TOPIC_META).map(([id, [t, hint]]) => { const kw = [].concat(j.kw?.[id] || []).map(x => String(x).trim().toLowerCase()).filter(x => /\d/.test(x) || (x.length >= 7 && !/^(клиент|соцсет|покупат|сарафан)/.test(x))).slice(0, 4); // only telling marks; the judge with quotes is the main check
+        return { id, t, hint, fact: clip(String(j.facts[id]), 300), rx: kw.length ? '(' + kw.map(esc).join('|') + ')' : '(?!)' }; });
+      const title = clip(String(j.title || ''), 60).replace(/[«»"]/g, '');
+      const c = { id: 'gen-' + n.id, nid: n.id, voice: rnd(BANK.VOICE[g]), client: { name, role: `${n.biz}${title ? ` «${title}»` : ''}` }, greet: cap(clip(String(j.greet || `Здравствуйте! Я ${name}. Поможете с соцсетями?`), 300).trim()),
+        who: `Ты ${name}, владел${g === 'f' ? 'ица' : 'ец'} бизнеса: ${n.biz}${title ? ` «${title}»` : ''} в Иванове (${clip(String(j.place || ''), 80)}). Твой характер: ${ch}.`, topics };
+      c.persona = personaOf(c); return c;
+    } catch (e) { const s = rnd(BCLIENTS); return { ...s, nid: s.id, voice: '' }; }
+  };
+  const recentNiches = async keys => { const out = new Set(); for (const k of keys) { const r = await db.get('stand_kv', { k: 'gbi:' + k }); for (const id of (r?.ids || []).slice(0, 8)) { const b = await db.get('stand_kv', { k: 'gbt:' + id }); (b?.set?.niches || []).forEach(x => out.add(x)); } } return out; };
+  const battleSet2 = async (keys) => {
+    const avoid = await recentNiches(keys), used = new Set();
+    const nz = () => { let pool = BANK.NICHES.filter(n => !avoid.has(n.id) && !used.has(n.id)); if (!pool.length) pool = BANK.NICHES.filter(n => !used.has(n.id)); const n = rnd(pool); used.add(n.id); return n; };
+    const kinds = shuffle(BPOOL.ROUNDS.filter(k => ROUND_KINDS[k])).slice(0, BPOOL.PER_BATTLE);
+    const rounds = kinds.map(kind => ({ kind, t: ROUND_KINDS[kind].pick(nz) }));
+    const cl = await genClient(nz());
+    rounds.push({ kind: 'dopros', client: cl });
+    for (const r of rounds) if (r.kind === 'pitch' && r.t.name === cl.client?.name) { const g = BANK.NAMES.f.includes(r.t.name) ? 'f' : 'm'; r.t.name = rnd(BANK.NAMES[g].filter(x => x !== r.t.name)); } // two different people in one battle
+    return { rounds, niches: [...used] };
+  };
+  const personaReply = async (cl, msgs) => {
+    const hist = msgs.slice(-16).map(m => m.role === 'assistant' ? { role: 'assistant', text: JSON.stringify({ reply: m.text }) } : m), raw = {};
+    const j = await askJson(cl.persona, hist, { temperature: 0.5, maxTokens: 300 }, j => j && (j.reply || j.answer || j.text), raw);
+    const rt = String(raw.text || ''), rm = rt.match(/"(?:reply|answer|text)"\s*:\s*("(?:[^"\\]|\\.)*")/); let plain = '';
+    if (rm) { try { plain = JSON.parse(rm[1]).trim(); } catch {} } if (!plain) plain = rt.split('```')[0].split(/[\[{]/)[0].trim();
+    let reply = j ? clip(String(j.reply || j.answer || j.text), 600).trim() : plain.length > 3 ? clip(plain, 600) : '';
+    if (!reply) reply = 'Простите, отвлеклись. Повторите, пожалуйста, вопрос?';
+    reply = reply.charAt(0).toUpperCase() + reply.slice(1); return reply.replace(new RegExp('^(' + cl.client.name + '|Заказчик|Клиент)\\s*:\\s*', 'i'), '');
+  };
+  const IDEA = cl => `Ты судья учебного баттла SMM-специалистов. Агент поговорил с клиентом (${cl.client.name}, ${cl.client.role}) и предложил свою идею продвижения. Оцени идею от 0 до 10:
+- опирается ли она на то, что клиент сказал в диалоге (цель, покупатели, отличие, предложение, бюджет и сроки);
+- конкретна ли она: что именно сделать, для кого, какое действие должен сделать читатель и как понять, что сработало;
+- реалистична ли при бюджете клиента.
+Пустая идея, идея не про этого клиента или общие слова — 0–2 балла. Не придумывай факты, которых нет в диалоге.${GENERIC}
+Верни строго JSON без текста вокруг: {"score":N,"verdict":"1–2 коротких предложения агенту на «вы»: что сильное и чего не хватило"}`;
+  const scoreDopros = async (cl, msgs, offer) => {
+    const ids = cl.topics.map(t => t.id);
+    const cov = new Set(await judgeBrief({ topics: cl.topics }, msgs)); // facts only with a real quote from the dialog
+    for (const t of cl.topics) { let rx; try { rx = new RegExp(t.rx, 'i'); } catch { continue; } if (msgs.some(m => m.role === 'assistant' && rx.test(m.text))) cov.add(t.id); }
+    const dlg = msgs.map(m => `${m.role === 'user' ? 'Агент' : 'Клиент'}: ${m.text}`).join('\n');
+    const ai = offer.length >= 20 ? await aiScore(IDEA(cl), `Диалог:\n${dlg}\n\nИдея агента:\n${offer}`, 300) : { score: 0, verdict: 'Идеи нет, поэтому баллы только за факты.' };
+    const facts = ids.filter(x => cov.has(x));
+    return { pts: Math.round(12 * facts.length / ids.length), ai: Math.round(shortCap(offer, ai.score) * 0.8), d: { facts: facts.length, n: ids.length, got: cl.topics.filter(t => cov.has(t.id)).map(t => t.t), idea: ai.score, verdict: ai.verdict, offer } };
+  };
+  const getB = async (id, u) => { id = String(id || '').replace(/[^\w]/g, '').slice(0, 20); const bt = id && await db.get('stand_kv', { k: 'gbt:' + id }); if (!bt || (bt.a !== u.key && bt.b !== u.key)) throw err('Баттл не найден', 404); return bt; };
+  const mySide = async (bt, u) => { const s = bt.a === u.key ? 'a' : 'b'; const k = sideKey(bt.id, s); const x = (await db.get('stand_kv', { k })) || { k, ttl: bt.ttl }; x.r ||= {}; return x; };
+  const playable = async bt => { if (bt.v !== 2) throw err('Это баттл старого формата'); const [sa, sb] = await sides(bt); const d = derive(bt, sa, sb); if (d.st !== 'open') throw err(d.st === 'pending' ? 'Соперник ещё не принял вызов' : 'Баттл уже закрыт'); };
+  // stake and rewards of closed v2 battles: each player settles only their own profile, in the order battles closed (win streak)
+  const claim2 = async (u, p) => {
+    const r = await db.get('stand_kv', { k: 'gbi:' + u.key }); if (!r?.ids?.length) return { gain: 0, list: [] };
+    p.bclaim ||= []; p.hold ||= {}; const todo = [];
+    for (const id of r.ids) { if (p.bclaim.includes(id)) continue; const bt = await db.get('stand_kv', { k: 'gbt:' + id }); if (!bt || bt.v !== 2) continue;
+      const [sa, sb] = await sides(bt); const d = derive(bt, sa, sb); if (d.st === 'pending' || d.st === 'open') continue; todo.push({ bt, d, at: d.doneAt || bt.acceptBy || bt.at }); }
+    if (!todo.length) return { gain: 0, list: [] };
+    todo.sort((x, y) => x.at - y.at); let gain = 0; const list = [];
+    for (const { bt, d } of todo) {
+      delete p.hold[bt.id]; p.bclaim = [bt.id, ...p.bclaim].slice(0, 80);
+      if (d.st !== 'done') continue;
+      const pay = payout(bt, d, bt.a === u.key); p.bt ||= { win: 0, draw: 0, lose: 0 }; p.bt[pay.r] = (p.bt[pay.r] || 0) + 1;
+      let bonus = 0; if (pay.r === 'win') { p.bt.streak = (p.bt.streak || 0) + 1; p.bt.best = Math.max(p.bt.best || 0, p.bt.streak); bonus = Math.min(20, 5 * (p.bt.streak - 1)); } else if (pay.r === 'lose') p.bt.streak = 0;
+      const delta = pay.xp + bonus + pay.stake + pay.penalty; gain += delta;
+      if (delta > 0) addXp(p, delta); else p.xp = Math.max(0, p.xp + delta);
+      list.push({ id: bt.id, r: pay.r, delta, bonus, streak: p.bt.streak || 0 });
+    }
+    p.updated = Date.now(); await db.put('stand_kv', p); cache.t = 0; return { gain, list };
+  };
   return {
     'GET /api/game/state': async (req, b, u) => {
       const p = await load(u); const tz = tzOf(p, new URL(req.url, 'http://x').searchParams.get('tz'));
-      const before = rankOf(p.xp).rank; const bgain = await claimBattles(u, p); const won = await claimMissions(u, p).catch(() => []); const after = rankOf(p.xp).rank;
+      const before = rankOf(p.xp).rank; const bgain = (await claimBattles(u, p)) + (await claim2(u, p).catch(e => { console.error('claim2', e.message); return { gain: 0 }; })).gain; const won = await claimMissions(u, p).catch(() => []); const after = rankOf(p.xp).rank;
       const bts = await myBattles(u).catch(() => []);
-      const news = { incoming: bts.filter(x => x.status === 'open' && x.role === 'to' && x.my == null).map(x => ({ id: x.id, name: x.opp.name })), done: bts.filter(x => x.status === 'done').slice(0, 5).map(x => ({ id: x.id, name: x.opp.name, result: x.result, at: x.at })), gain: bgain, rankUp: after !== before ? after : '' };
+      const news = { incoming: bts.filter(x => x.v === 2 ? x.status === 'pending' && x.role === 'to' : x.status === 'open' && x.role === 'to' && x.my == null).map(x => ({ id: x.id, name: x.opp.name, stake: x.stake || 0 })), turn: bts.filter(x => x.v === 2 && x.status === 'open' && x.my.rounds < x.rounds.length).length, done: bts.filter(x => x.status === 'done').slice(0, 5).map(x => ({ id: x.id, name: x.opp.name, result: x.result, at: x.at })), gain: bgain, rankUp: after !== before ? after : '' };
       const ph = p.photo ? await db.get('stand_kv', { k: 'gp:' + pidOf(u.key) }) : null;
       const cel = await db.get('stand_kv', { k: 'gcel:' + u.key }).catch(() => null); // finale shown (kept apart from progress)
       return { ...view(p, tz), celebrated: cel?.ops || [], briefAt: p.brief || {}, frame: frameOf(p), hasFrame: ownsFrame(p), role: u.role, me: pidOf(u.key), battles: news, missionWins: won, photo: ph && !ph.hidden ? imgPath('p', pidOf(u.key), p.photo) : '', photoHidden: !!ph?.hidden };
@@ -266,30 +420,91 @@ export function gameRoutes({ db, gpt, clip, aiQuota, aiExempt = () => false, ext
     },
     // ---------- team: leaderboard, leagues, partner battles ----------
     'GET /api/game/team': async (req, b, u) => {
-      const p = await load(u); await claimBattles(u, p);
+      const p = await load(u); await claimBattles(u, p); await claim2(u, p).catch(e => console.error('claim2', e.message));
       const all = await players(); const me = pidOf(u.key);
       if (!all.some(x => x.pid === me)) all.push(card(u.key, p));
       const lg = leagueOf(p.xp);
-      const list = all.map(x => ({ ...x, me: x.pid === me, can: x.pid !== me && x.league === lg, lock: x.pid === me ? '' : x.league > lg ? `Лига «${RANKS[x.league][1]}» старше вашей. Наберите ещё ${RANKS[x.league][0] - p.xp} опыта, чтобы вызывать её игроков.` : x.league < lg ? `Игрок пока в лиге «${RANKS[x.league][1]}». Баттлы идут только внутри одной лиги.` : '' }));
+      const list = all.map(x => ({ ...x, me: x.pid === me, can: x.pid !== me, lock: '' }));
       const team = { players: list.length, stars: list.reduce((a, x) => a + x.stars, 0), opsDone: list.reduce((a, x) => a + x.ops, 0), week: list.reduce((a, x) => a + x.week, 0), active: list.filter(x => x.week > 0).length };
-      return { me, league: lg, players: strip2(list), leagues: RANKS.map(([xp, t], i) => ({ i, t, xp, n: list.filter(x => x.league === i).length })), team, battles: await myBattles(u), weekStart: dstr(weekStart()), win: BATTLE_XP };
+      return { me, league: lg, players: strip2(list), leagues: RANKS.map(([xp, t], i) => ({ i, t, xp, n: list.filter(x => x.league === i).length })), team, battles: await myBattles(u), weekStart: dstr(weekStart()), win: BATTLE_XP, b2: { xp: B2.xp, minStake: B2.minStake, maxOut: B2.maxOut, balance: balOf(p), maxStake: Math.floor(balOf(p) / 2), acceptH: Math.round(B2.acceptMs / 36e5), playH: Math.round(B2.playMs / 36e5), streak: p.bt?.streak || 0, best: p.bt?.best || 0, rounds: BPOOL.ROUNDS.map(k => BPOOL.TITLES[k]) } };
     },
-    'POST /api/game/battle/new': async (req, body, u) => {
+
+    // ---------- battles v2 ----------
+    'POST /api/game/battle/new': async (req, body, u, res, ip) => {
       const to = String(body.to || '').slice(0, 12); const me = pidOf(u.key); if (to === me) throw err('Нельзя вызвать самого себя');
-      const p = await load(u); const all = await players(); const opp = all.find(x => x.pid === to); if (!opp) throw err('Игрок не найден', 404);
-      const lg = leagueOf(p.xp); if (opp.league !== lg) throw err(opp.league > lg ? `Сначала дорастите до лиги «${RANKS[opp.league][1]}»` : 'Баттлы идут только внутри одной лиги', 403);
-      const mine = await myBattles(u, true);
-      if (mine.some(x => x.status === 'open' && x.opp.pid === to)) throw err('С этим игроком уже идёт баттл');
-      if (mine.filter(x => x.status === 'open' && x.role === 'from').length >= 3) throw err('Можно держать не больше 3 открытых вызовов');
-      const oppP = await db.get('stand_kv', { k: 'g:' + opp.key });
-      const items = battleSet(p, oppP || {}); if (items.length < 4) throw err('Пока мало пройденных заданий для баттла');
-      const id = Date.now().toString(36) + randomBytes(3).toString('hex');
-      const bt = { k: 'gbt:' + id, id, a: u.key, b: opp.key, an: u.tester, bn: opp.name, items, at: Date.now(), exp: Date.now() + BATTLE_TTL, ra: null, rb: null, st: 'open', ttl: Math.ceil(Date.now() / 1000) + 30 * 86400 };
+      const p = await load(u); const all = await players(); const opp = all.find(x => x.pid === to); if (!opp) throw err('Агент не найден', 404);
+      const bal = balOf(p), max = Math.floor(bal / 2), stake = Math.round(+body.stake || 0);
+      if (max < B2.minStake) throw err(`Для ставки нужно хотя бы ${B2.minStake * 2} опыта на счёте. Сейчас: ${Math.max(0, bal)}`);
+      if (!(stake >= B2.minStake && stake <= max)) throw err(`Ставка от ${B2.minStake} до ${max} опыта`);
+      const mine = await myBattles(u);
+      if (mine.some(x => ['pending', 'open'].includes(x.status) && x.opp.pid === to)) throw err('С этим агентом баттл уже идёт');
+      if (mine.filter(x => x.v === 2 && ['pending', 'open'].includes(x.status) && x.role === 'from').length >= B2.maxOut) throw err(`Можно держать не больше ${B2.maxOut} своих вызовов. Дождитесь ответа на прошлые`);
+      const id = Date.now().toString(36) + randomBytes(3).toString('hex'); const now = Date.now();
+      const bt = { k: 'gbt:' + id, id, v: 2, a: u.key, b: opp.key, an: p.name || u.tester, bn: opp.name, stake, at: now, acceptBy: now + B2.acceptMs, st: 'pending', ttl: Math.ceil(now / 1000) + 30 * 86400 };
+      p.hold ||= {}; p.hold[id] = stake; p.updated = now; await db.put('stand_kv', p); // own stake is held until the battle closes
       await db.put('stand_kv', bt); await index(u.key, id); await index(opp.key, id);
-      return { battle: pub(bt, u.key, true) };
+      return { battle: pub2(bt, null, null, u.key), balance: balOf(p) };
+    },
+    'POST /api/game/battle/accept': async (req, body, u, res, ip) => {
+      const bt = await getB(body.id, u); if (bt.v !== 2) throw err('Это баттл старого формата');
+      if (bt.b !== u.key) throw err('Принять вызов может только тот, кого вызвали'); const d = derive(bt, null, null);
+      if (d.st !== 'pending') throw err(d.st === 'expired' ? 'Вызов истёк: прошло больше суток' : 'Вызов уже не активен');
+      const p = await load(u); const bal = balOf(p); if (bal < bt.stake) throw err(`Не хватает опыта на ставку: нужно ${bt.stake}, на счёте ${Math.max(0, bal)}. Пройдите шаг или тренировку и возвращайтесь`);
+      await aiQuota(u, ip); // the AI builds a fresh client for the final round
+      bt.set = await battleSet2([bt.a, bt.b]);
+      { const again = await db.get('stand_kv', { k: bt.k }); if (again?.set) return { battle: pub2(again, null, null, u.key), balance: balOf(await load(u)) }; } // a duplicate request already accepted it
+      const now = Date.now(); bt.st = 'open'; bt.acc = now; bt.playBy = now + B2.playMs;
+      p.hold ||= {}; p.hold[bt.id] = bt.stake; p.updated = now; await db.put('stand_kv', p);
+      await db.put('stand_kv', bt);
+      return { battle: pub2(bt, null, null, u.key), balance: balOf(p) };
+    },
+    'POST /api/game/battle/start': async (req, body, u) => {
+      const bt = await getB(body.id, u); await playable(bt); const s = await mySide(bt, u); const i = nDone(s);
+      if (i >= NR(bt)) throw err('Вы уже сыграли все раунды'); const rd = bt.set.rounds[i];
+      if (!s.r[i]) { s.r[i] = { start: Date.now() }; await db.put('stand_kv', s); }
+      if (rd.kind === 'dopros') { const cl = rd.client; return { i, kind: 'dopros', title: BPOOL.TITLES.dopros, maxQ: B2.maxQ, client: cl.client, greet: cl.greet, msgs: s.r[i].msgs || [], stages: cl.topics.map(t => t.t) }; }
+      return { i, kind: rd.kind, title: BPOOL.TITLES[rd.kind], task: ROUND_KINDS[rd.kind].view(rd.t), started: s.r[i].start, now: Date.now() };
+    },
+    'POST /api/game/battle/round': async (req, body, u, res, ip) => {
+      const bt = await getB(body.id, u); await playable(bt); const s = await mySide(bt, u); const i = nDone(s);
+      if (+body.i !== i) throw err('Этот раунд уже сыгран'); const rd = bt.set.rounds[i]; const cur = s.r[i] || { start: Date.now() };
+      const sec = (Date.now() - (cur.start || Date.now())) / 1000; const p = await load(u); let out;
+      if (rd.kind === 'dopros') {
+        const offer = clip(String(body.answer?.offer || ''), 1200).trim(); if ((cur.msgs || []).filter(m => m.role === 'user').length < 1) throw err('Сначала задайте клиенту хотя бы один вопрос');
+        await aiQuota(u, ip); out = await scoreDopros(rd.client, cur.msgs || [], offer); out.text = offer;
+      } else { const K = ROUND_KINDS[rd.kind]; if (K.ai) await aiQuota(u, ip); out = await K.score(rd.t, body.answer || {}, sec); out.text = K.text?.(body.answer); }
+      // the same words as in your previous battles: the AI part of the score is halved
+      if (out.text && out.ai) { const sim = canned(p, out.text); if (sim > 0.5) { out.ai = Math.floor(out.ai / 2); out.d.canned = true; } }
+      remember(p, out.text);
+      const pts = Math.max(0, Math.min(20, (out.pts || 0) + (out.ai || 0)));
+      { const again = await mySide(bt, u); if (again.r[i]?.at) throw err('Этот раунд уже сыгран'); } // a duplicate request got here first
+      s.r[i] = { ...cur, pts, d: out.d, at: Date.now() }; if (nDone(s) === NR(bt)) s.done = Date.now();
+      await db.put('stand_kv', s); p.updated = Date.now(); await db.put('stand_kv', p);
+      const [sa, sb] = await sides(bt); const before = rankOf(p.xp).rank; const cl = await claim2(u, await load(u)); const p2 = await load(u);
+      return { battle: pub2(bt, sa, sb, u.key), round: { i, pts, ...out.d }, gain: cl.gain, claims: cl.list, rankUp: rankOf(p2.xp).rank !== before ? rankOf(p2.xp).rank : '', state: { ...view(p2, tzOf(p2)), balance: balOf(p2) } };
+    },
+    'POST /api/game/battle/ask': async (req, body, u, res, ip) => {
+      const bt = await getB(body.id, u); await playable(bt); const s = await mySide(bt, u); const i = nDone(s); const rd = bt.set.rounds[i];
+      if (rd?.kind !== 'dopros' || !s.r[i]) throw err('Сейчас не допрос');
+      const cur = s.r[i]; cur.msgs ||= []; const asked = cur.msgs.filter(m => m.role === 'user').length;
+      if (asked >= B2.maxQ) throw err(`Вопросы закончились (${B2.maxQ} из ${B2.maxQ}). Напишите свою идею`);
+      const text = clip(body.text, body.voice ? 900 : 600).trim(); if (text.length < 2) throw err('Напишите вопрос');
+      await aiQuota(u, ip);
+      cur.msgs.push({ role: 'user', text }); const reply = await personaReply(rd.client, cur.msgs); cur.msgs.push({ role: 'assistant', text: reply });
+      await db.put('stand_kv', s);
+      let audio = ''; if (body.voice && speech) { try { await voiceLimit(u, 'tts'); audio = (await speech.tts(reply, rd.client.voice ? { voice: rd.client.voice } : voiceFor(rd.client.client.name))).toString('base64'); } catch (e) { console.error(e.message); } }
+      return { reply, asked: asked + 1, max: B2.maxQ, audio, i: cur.msgs.length - 1 };
+    },
+    'POST /api/game/battle/tts': async (req, body, u) => {
+      const bt = await getB(body.id, u); await playable(bt); const s = await mySide(bt, u); const i = nDone(s); const rd = bt.set.rounds[i]; let text = '', voice;
+      if (rd?.kind === 'dopros') { voice = rd.client.voice ? { voice: rd.client.voice } : voiceFor(rd.client.client.name); if (body.what === 'msg') { const m = (s.r[i]?.msgs || [])[+body.i | 0]; if (!m || m.role !== 'assistant') throw err('Сообщение не найдено', 404); text = m.text; } else text = rd.client.greet; }
+      else if (rd?.kind === 'pitch') { voice = { voice: rd.t.voice || 'alena' }; text = rd.t.doubt; } else throw err('В этом раунде нет голоса');
+      await voiceLimit(u, 'tts'); return { audio: (await speech.tts(text, voice)).toString('base64') };
     },
     'GET /api/game/battle': async (req, b, u) => {
-      const bt = await getBattle(new URL(req.url, 'http://x').searchParams.get('id'), u); return { battle: pub(bt, u.key, true) };
+      const id = new URL(req.url, 'http://x').searchParams.get('id'); const b2 = await getB(id, u);
+      if (b2.v === 2) { const [sa, sb] = await sides(b2); return { battle: pub2(b2, sa, sb, u.key) }; }
+      const bt = await getBattle(id, u); return { battle: pub(bt, u.key, true) };
     },
     'POST /api/game/battle/play': async (req, body, u) => {
       const bt = await getBattle(body.id, u); const side = bt.a === u.key ? 'ra' : 'rb';
@@ -303,6 +518,11 @@ export function gameRoutes({ db, gpt, clip, aiQuota, aiExempt = () => false, ext
       return { battle: pub(bt, u.key), gain: claimed, rankUp: after !== before ? after : '', state: view(p, tzOf(p)) };
     },
     'POST /api/game/battle/decline': async (req, body, u) => {
+      const b2 = await getB(body.id, u);
+      if (b2.v === 2) { // the invited player declines, the challenger withdraws; stakes come back at the next claim
+        if (derive(b2, null, null).st !== 'pending') throw err('Вызов уже не активен');
+        b2.st = b2.b === u.key ? 'declined' : 'cancelled'; await db.put('stand_kv', b2); const p = await load(u); await claim2(u, p);
+        return { ok: true, battles: await myBattles(u), balance: balOf(await load(u)) }; }
       const bt = await getBattle(body.id, u); if (bt.st !== 'open') throw err('Баттл уже закрыт');
       if (bt.b !== u.key || bt.rb) throw err('Отклонить может только тот, кого вызвали');
       bt.st = 'declined'; await db.put('stand_kv', bt); return { ok: true, battles: await myBattles(u) };
@@ -466,7 +686,7 @@ export function gameRoutes({ db, gpt, clip, aiQuota, aiExempt = () => false, ext
     },
     'POST /api/game/buy': async (req, body, u) => {
       const it = SHOP.find(x => x.id === body.id); if (!it) throw err('Нет такого товара', 404);
-      const p = await load(u); const bal = p.xp - p.spent;
+      const p = await load(u); const bal = balOf(p);
       if (bal < it.p) throw err(`Не хватает ${it.p - bal} опыта`);
       if (it.once && p.bought.some(b => b.id === it.id)) throw err('Это уже ваше');
       if (it.id === 'freeze' && p.freeze >= it.max) throw err('Больше двух заморозок в запасе не бывает');
