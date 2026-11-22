@@ -385,7 +385,7 @@ export function gameRoutes({ db, gpt, clip, aiQuota, extractJson, speech, VOICE_
       s.covered = [...new Set([...s.covered, ...cov.filter(c => ids.includes(c))])];
       if (s.covered.length < ids.length) s.covered = [...new Set([...s.covered, ...await judgeBrief(it, s.msgs)])];
       await db.put('stand_kv', s);
-      let audio = ''; if (body.voice && speech) { try { audio = (await speech.tts(reply, voiceFor(st.client?.name))).toString('base64'); } catch (e) { console.error(e.message); } }
+      let audio = ''; if (body.voice && speech) { try { await voiceLimit(u, 'tts'); audio = (await speech.tts(reply, voiceFor(st.client?.name))).toString('base64'); } catch (e) { console.error(e.message); } }
       return { reply, covered: s.covered, asked: s.msgs.filter(m => m.role === 'user').length, left, audio, i: s.msgs.length - 1 };
     },
     // voice mode of the brief: the client's lines are synthesised (only texts the server knows: the greeting or a reply of this session)
