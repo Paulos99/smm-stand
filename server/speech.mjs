@@ -51,5 +51,6 @@ export function createSpeech({ iamToken, folder }) {
   return { tts, stt };
 }
 // a distinct voice per client character; an unknown male name gets a male voice
-export const VOICES = { 'Марина': { voice: 'marina', role: 'friendly' }, 'Ирина': { voice: 'dasha', role: 'friendly' } };
+export const VOICES = { 'Марина': { voice: 'marina', role: 'friendly' }, 'Ирина': { voice: 'dasha', role: 'friendly' }, 'Светлана': { voice: 'jane', role: 'good' }, 'Наталья': { voice: 'lera', role: 'friendly' },
+  'Елена': { voice: 'julia', role: 'neutral' }, 'Анастасия': { voice: 'masha', role: 'friendly' }, 'Вера': { voice: 'alena', role: 'good' } };
 export const voiceFor = (name = '') => VOICES[name] || (/[бвгджзклмнпрстфхцчшщ]$/i.test(name) ? { voice: 'filipp' } : { voice: 'alena', role: 'good' });
