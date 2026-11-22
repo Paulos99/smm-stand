@@ -14,7 +14,10 @@ const FOLDER = process.env.YC_FOLDER_ID || '';
 const MODEL = process.env.GPT_MODEL || 'yandexgpt-lite/latest';
 const ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://paulos99.github.io').split(/[;,]/);
 const AI_PER_USER_DAY = +process.env.AI_PER_USER_DAY || 40;
-const AI_GLOBAL_DAY = +process.env.AI_GLOBAL_DAY || 400;
+const AI_GLOBAL_DAY = +process.env.AI_GLOBAL_DAY || 2000;
+// testing period: teachers (and extra keys listed in AI_EXEMPT_KEYS) skip the per-user and per-IP limits; the global cap still applies
+const AI_EXEMPT_KEYS = String(process.env.AI_EXEMPT_KEYS || '').split(',').map(x => x.trim()).filter(Boolean);
+const aiExempt = u => !!u && (u.role === 'teacher' || AI_EXEMPT_KEYS.includes(u.key));
 const SESSION_MS = 30 * 24 * 3600e3;
 const AI_PER_IP_DAY = +process.env.AI_PER_IP_DAY || 80;
 const GUEST_PER_IP_HOUR = +process.env.GUEST_PER_IP_HOUR || 30;
@@ -102,6 +105,7 @@ async function aiCount(u, ip) {
   const mine = await db.incr('stand_kv', { k: `ai:${u.key}:${d}` }, 'n');
   const byIp = await db.incr('stand_kv', { k: `aiip:${sha(ip).slice(0, 16)}:${d}` }, 'n');
   const all = await db.incr('stand_kv', { k: `ai:all:${d}` }, 'n');
+  if (aiExempt(u)) { if (all > AI_GLOBAL_DAY) throw Object.assign(new Error('Общий дневной лимит ИИ на стенде исчерпан. Завтра снова можно.'), { code: 429 }); return { mine: 0, all, exempt: true }; }
   if (byIp > AI_PER_IP_DAY) throw Object.assign(new Error('С этого интернета сегодня уже много ИИ-запросов. Завтра снова можно.'), { code: 429 });
   if (mine > AI_PER_USER_DAY) throw Object.assign(new Error(`На сегодня лимит ИИ исчерпан (${AI_PER_USER_DAY} запросов). Завтра снова можно.`), { code: 429 });
   if (all > AI_GLOBAL_DAY) throw Object.assign(new Error('Общий дневной лимит ИИ на стенде исчерпан. Завтра снова можно.'), { code: 429 });
@@ -225,7 +229,7 @@ const SLIDES = (() => { try { return JSON.parse(readFileSync(new URL('./game-sli
 await initDB();
 const gptCounted = async (...a) => { const r = await gpt(...a); await db.incr('stand_kv', { k: `aitok:${mskDay()}` }, 'n', r.tokens); return r; };
 const speech = createSpeech({ iamToken, folder: FOLDER });
-Object.assign(routes, gameRoutes({ db, gpt: gptCounted, clip, extractJson, speech, VOICE_RATE, VOICE_MAX_S, aiQuota: async (u, ip) => AI_PER_USER_DAY - (await aiCount(u, ip)).mine }));
+Object.assign(routes, gameRoutes({ db, gpt: gptCounted, clip, extractJson, speech, VOICE_RATE, VOICE_MAX_S, aiExempt, aiQuota: async (u, ip) => AI_PER_USER_DAY - (await aiCount(u, ip)).mine }));
 http.createServer(async (req, res) => {
   const origin = req.headers.origin;
   if (req.method === 'OPTIONS') return send(res, 204, {}, origin);

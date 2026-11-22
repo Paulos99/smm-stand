@@ -125,7 +125,7 @@ const STORM = it => `Ты креативный директор СММ-аген�
 Тебе дан список идей ученика. Для каждой идеи по порядку реши: ok — идея относится к задаче и её можно реализовать в соцсетях (true/false); fresh — идея не банальная, не «конкурс репостов» и не «скидка 10%» (true/false); note — 3–8 слов, почему.
 Верни строго JSON без текста вокруг: {"ideas":[{"ok":true,"fresh":false,"note":"…"}]}`;
 
-export function gameRoutes({ db, gpt, clip, aiQuota, extractJson, speech, VOICE_RATE = 16000, VOICE_MAX_S = 60 }) {
+export function gameRoutes({ db, gpt, clip, aiQuota, aiExempt = () => false, extractJson, speech, VOICE_RATE = 16000, VOICE_MAX_S = 60 }) {
   const load = async u => { const p = (await db.get('stand_kv', { k: 'g:' + u.key })) || blank(u); p.spent ||= 0; p.bought ||= []; p.train ||= { last: '', n: 0 }; p.brief ||= {}; return p; };
   const tzOf = (p, raw) => validTz(String(raw || '')) || p.tz || 'Europe/Moscow';
   const sess = async (u, kind, sid) => { sid = clip(sid, 24).replace(/[^\w-]/g, ''); if (!sid) throw err('bad sid'); const k = `g${kind}:${u.key}:${sid}`; return (await db.get('stand_kv', { k })) || { k, at: Date.now(), ttl: Math.ceil(Date.now() / 1000) + 2 * 86400 }; };
@@ -137,7 +137,7 @@ export function gameRoutes({ db, gpt, clip, aiQuota, extractJson, speech, VOICE_
   };
   const askJson = async (system, msgs, opts, ok) => { for (let a = 0; a < 2; a++) { const r = await gpt(system + (a ? ' ВАЖНО: ответь только JSON-объектом.' : ''), msgs, { ...opts, temperature: a ? 0.1 : opts.temperature }); try { const j = extractJson(r.text); if (ok(j)) return j; } catch {} } return null; };
   const voiceLimit = async (u, kind) => { const d = new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10);
-    if (await db.incr('stand_kv', { k: `vo:${kind}:${u.key}:${d}` }, 'n') > 80) throw err('На сегодня голосовых хватит, завтра снова можно. Пока можно писать текстом', 429);
+    if (!aiExempt(u) && await db.incr('stand_kv', { k: `vo:${kind}:${u.key}:${d}` }, 'n') > 80) throw err('На сегодня голосовых хватит, завтра снова можно. Пока можно писать текстом', 429);
     if (await db.incr('stand_kv', { k: `vo:${kind}:all:${d}` }, 'n') > 1500) throw err('Голосовые на сегодня закончились, пишите текстом', 429); };
   const sessItem = async (u, op, n, type) => { const st = stepOf(op, n); const it = st?.items.find(x => x.type === type); if (!it) throw err('Шаг не найден', 404); const p = await load(u); if (!unlocked(p, op, n)) throw err('Шаг пока закрыт', 403); return { st, it }; };
   // ---------- weekly missions, photos, teacher cabinet ----------
