@@ -107,9 +107,10 @@ const JUDGE = it => `Ты проверяешь учебный бриф SMM-сп�
 2) специалист сам сформулировал или предложил этот пункт конкретно (например, назвал целевую аудиторию, предложение, срок, способ измерения), а клиент согласился, одобрил или не возразил;
 3) факт прозвучал в уточняющем вопросе специалиста, и клиент его подтвердил.
 Не считается: специалист только спросил, а ответа нет; ответ расплывчатый без конкретики («всем», «посмотрим»); клиент возразил.
+Не считается и догадка: если факт не прозвучал прямо, а только «подразумевается» или «следует из контекста», пункт не установлен.
 Пункты (код: что нужно выяснить):
 ${it.topics.map(t => `- ${t.id}: ${t.t}. ${t.hint || ''}`).join('\n')}
-Верни строго JSON без текста вокруг: {"covered":["коды установленных пунктов"],"why":{"код":"короткая цитата-основание"}}`;
+Верни строго JSON без текста вокруг: {"covered":["коды установленных пунктов"],"why":{"код":"дословная цитата из диалога, где факт прозвучал"}}`;
 const AGREE = /(^|[^а-яё])(да|ага|согласн|отлично|хорошо|давайте|подходит|супер|идёт|идет|договорились|можно|поддерживаю|жду)/i;
 const CLIENT = `Ты Марина, владелица кофейни «Точка тепла» у центра Иванова (ул. Ленина, 5, с 8 до 21). К тебе пришёл начинающий SMM-специалист собирать бриф. Ты НЕ специалист по SMM и не ассистент: не давай советов по продвижению, не составляй бриф, не задавай вопросов про его услуги, не говори, что ты ИИ. Отвечай живо и разговорно, своими словами, от первого лица, 1–3 коротких предложения, только на то, о чём спросили. Не зачитывай факты списком и не раскрывай сразу несколько тем, если спросили про одну. На расплывчатый вопрос отвечай расплывчато или переспроси.
 Факты, которые ты раскрываешь только на прямой вопрос:
@@ -140,9 +141,14 @@ export function gameRoutes({ db, gpt, clip, aiQuota, aiExempt = () => false, ext
   const judgeBrief = async (it, msgs) => {
     const ids = it.topics.map(t => t.id); if (!msgs?.length) return [];
     const dlg = msgs.slice(-28).map(m => `${m.role === 'user' ? 'Специалист' : 'Клиент'}: ${m.text}`).join('\n');
-    try { const j = await askJson(JUDGE(it), [{ role: 'user', text: dlg }], { temperature: 0, maxTokens: 250 }, j => j && (Array.isArray(j.covered) || Array.isArray(j.items))); return j ? (j.covered || j.items).map(String).filter(c => ids.includes(c)) : []; } catch { return []; }
+    try { const j = await askJson(JUDGE(it), [{ role: 'user', text: dlg }], { temperature: 0, maxTokens: 250 }, j => j && (Array.isArray(j.covered) || Array.isArray(j.items))); if (!j) return [];
+      // a fact counts only if its quote really is in the dialog: guards against «implied by context» guesses
+      const norm = x => String(x || '').toLowerCase().replace(/ё/g, 'е').replace(/^\s*(клиент|специалист)\s*:/, '').replace(/[^а-яa-z0-9]+/g, ''), all = norm(dlg);
+      const quoted = c => { if (!j.why || typeof j.why !== 'object') return true; const q = norm(j.why[c]); if (q.length < 6) return false; if (all.includes(q)) return true;
+        for (let i = 0; i + 12 <= q.length; i += 4) if (all.includes(q.slice(i, i + 12))) return true; return false; };
+      return (j.covered || j.items).map(String).filter(c => ids.includes(c) && quoted(c)); } catch { return []; }
   };
-  const askJson = async (system, msgs, opts, ok) => { for (let a = 0; a < 2; a++) { const r = await gpt(system + (a ? ' ВАЖНО: ответь только JSON-объектом.' : ''), msgs, { ...opts, temperature: a ? 0.1 : opts.temperature }); try { const j = extractJson(r.text); if (ok(j)) return j; } catch {} } return null; };
+  const askJson = async (system, msgs, opts, ok, raw) => { for (let a = 0; a < 2; a++) { const r = await gpt(system + (a ? ' ВАЖНО: ответь только JSON-объектом.' : ''), msgs, { ...opts, temperature: a ? 0.1 : opts.temperature }); if (raw) raw.text = r.text; try { const j = extractJson(r.text); if (ok(j)) return j; } catch {} } return null; };
   const voiceLimit = async (u, kind) => { const d = new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10);
     if (!aiExempt(u) && await db.incr('stand_kv', { k: `vo:${kind}:${u.key}:${d}` }, 'n') > 80) throw err('На сегодня голосовых хватит, завтра снова можно. Пока можно писать текстом', 429);
     if (await db.incr('stand_kv', { k: `vo:${kind}:all:${d}` }, 'n') > 1500) throw err('Голосовые на сегодня закончились, пишите текстом', 429); };
@@ -383,9 +389,16 @@ export function gameRoutes({ db, gpt, clip, aiQuota, aiExempt = () => false, ext
       s.msgs.push({ role: 'user', text });
       const ids = it.topics.map(t => t.id); const rxs = it.persona ? Object.fromEntries(it.topics.map(t => [t.id, new RegExp(t.rx, 'i')])) : TOPIC_RX;
       const prompt = it.persona || CLIENT;
-      const j = await askJson(prompt, s.msgs.slice(-16), { temperature: 0.5, maxTokens: 300 }, j => j && (j.reply || j.answer || j.text));
-      let reply = j ? clip(String(j.reply || j.answer || j.text), 600).trim() : ''; let cov = j ? [].concat(j.covered || []).map(String) : [];
+      // past client turns go to the model as the same JSON it must answer with, so it keeps the format deep into the dialog
+      const hist = s.msgs.slice(-16).map(m => m.role === 'assistant' ? { role: 'assistant', text: JSON.stringify({ reply: m.text }) } : m), raw = {};
+      const j = await askJson(prompt, hist, { temperature: 0.5, maxTokens: 300 }, j => j && (j.reply || j.answer || j.text), raw);
+      // a plain-text answer without JSON is still a usable reply (strip any code fence or JSON tail)
+      const rt = String(raw.text || ''), rm = rt.match(/"(?:reply|answer|text)"\s*:\s*("(?:[^"\\]|\\.)*")/); let plain = '';
+      if (rm) { try { plain = JSON.parse(rm[1]).trim(); } catch {} } // e.g. {"reply":"…"} {"covered":[…]}: two objects in one answer
+      if (!plain) plain = rt.split('```')[0].split(/[\[{]/)[0].trim();
+      let reply = j ? clip(String(j.reply || j.answer || j.text), 600).trim() : plain.length > 3 ? clip(plain, 600) : ''; let cov = j ? [].concat(j.covered || []).map(String) : [];
       if (!reply) reply = 'Ой, отвлеклась. Повторите, пожалуйста, вопрос?';
+      reply = reply.charAt(0).toUpperCase() + reply.slice(1); // facts in the persona start lowercase and the model sometimes copies that
       reply = reply.replace(new RegExp('^(' + (st.client?.name || 'Марина') + '|Заказчик|Клиент)\\s*:\\s*', 'i'), '');
       for (const [id, rx] of Object.entries(rxs)) if (rx.test(reply) || (rx.test(text) && AGREE.test(reply))) cov.push(id);
       s.msgs.push({ role: 'assistant', text: reply });

@@ -3,9 +3,9 @@
 import json, os, re, shutil, subprocess, tempfile, glob
 from PIL import Image
 S='/workspace/smm-stand/server'; OUT=S+'/game-files'; SL=S+'/game-slides'
-cat={int(l['id']):l for l in json.load(open('/tmp/prodcat/catalog.json'))['lessons']}
+cat={int(l['id']):l for l in json.load(open('/workspace/secure/game-files-src/prodcat/catalog.json'))['lessons']}
 LEC=json.load(open(S+'/game-content/lectures.json'))
-SRC={1:'/workspace/vps/bundle/smm/data/materials/lesson-1/',2:'/workspace/vps/bundle/smm/data/materials/lesson-2/',3:'/workspace/vps/bundle/smm/data/materials/lesson-3/',4:'/tmp/prod/lesson-4/',5:'/tmp/prod/lesson-5/',6:'/tmp/prod/lesson-6/'}
+SRC={1:'/workspace/vps/bundle/smm/data/materials/lesson-1/',2:'/workspace/vps/bundle/smm/data/materials/lesson-2/',3:'/workspace/vps/bundle/smm/data/materials/lesson-3/',4:'/workspace/secure/game-files-src/prod/lesson-4/',5:'/workspace/secure/game-files-src/prod/lesson-5/',6:'/workspace/secure/game-files-src/prod/lesson-6/'}
 # verified by size AND by the document's own heading (see mat_match.py); PPTX skipped: 70–90 MB, same slides as the PDF
 OK={1:['lecture','workbook'],2:['lecture','workbook','m1','m2','m3','m4'],3:['lecture','workbook','m1','m2','m3','m4'],4:['presentation','m1','m2','m3'],5:['lecture','m1','m2'],6:['presentation','m1','m2','m3','m4','m5']}
 GEN_PRES={1,2,3,5}  # school PDF not on hand: rebuilt from the same slides the deck viewer shows

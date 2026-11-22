@@ -12,7 +12,9 @@ CONTENT.lectures = JSON.parse(readFileSync(new URL('./content/lectures.json', im
 
 const PORT = +process.env.PORT || 8080;
 const FOLDER = process.env.YC_FOLDER_ID || '';
-const MODEL = process.env.GPT_MODEL || 'yandexgpt-lite/latest';
+// main model: Alice AI LLM Flash; GPT_FALLBACK is tried only when the main model errors (set it empty to switch the fallback off)
+const MODEL = process.env.GPT_MODEL || 'aliceai-llm-flash/latest';
+const FALLBACK = process.env.GPT_FALLBACK ?? 'yandexgpt-lite/latest';
 const ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://paulos99.github.io').split(/[;,]/);
 const AI_PER_USER_DAY = +process.env.AI_PER_USER_DAY || 40;
 const AI_GLOBAL_DAY = +process.env.AI_GLOBAL_DAY || 2000;
@@ -92,14 +94,19 @@ async function iamToken() {
   const r = await fetch('http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token', { headers: { 'Metadata-Flavor': 'Google' } });
   const j = await r.json(); tokCache = { t: j.access_token, exp: Date.now() + (j.expires_in || 3600) * 1000 }; return tokCache.t;
 }
-async function gpt(system, messages, { temperature = 0.6, maxTokens = 700 } = {}) {
-  const body = { modelUri: `gpt://${FOLDER}/${MODEL}`, completionOptions: { stream: false, temperature, maxTokens: String(maxTokens) },
+async function gpt(system, messages, opts = {}) {
+  try { return await gptOnce(MODEL, system, messages, opts); }
+  catch (e) { if (!FALLBACK || FALLBACK === MODEL) throw e; console.error('main model failed, fallback:', String(e.message).slice(0, 160)); return gptOnce(FALLBACK, system, messages, opts); }
+}
+async function gptOnce(model, system, messages, { temperature = 0.6, maxTokens = 700 } = {}) {
+  const body = { modelUri: `gpt://${FOLDER}/${model}`, completionOptions: { stream: false, temperature, maxTokens: String(maxTokens) },
     messages: [{ role: 'system', text: system }, ...messages.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', text: clip(m.text, 3000) }))] };
   let r, j; // network errors, timeouts and non-JSON answers are «AI did not answer» (502), never a bare 500
   try { r = await fetch('https://llm.api.cloud.yandex.net/foundationModels/v1/completion', { method: 'POST', headers: { authorization: 'Bearer ' + await iamToken(), 'x-folder-id': FOLDER, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(25000) }); j = await r.json(); }
   catch (e) { throw Object.assign(new Error('ai net ' + (e.name || '') + ' ' + String(e.message || '').slice(0, 120)), { code: 502 }); }
   if (!r.ok || !j?.result?.alternatives?.[0]) throw Object.assign(new Error('ai ' + r.status + ' ' + JSON.stringify(j).slice(0, 200)), { code: 502 });
-  return { text: j.result.alternatives[0].message.text, tokens: +j.result.usage.totalTokens || 0 };
+  const us = j.result.usage || {};
+  return { text: j.result.alternatives[0].message.text, tokens: +us.totalTokens || 0, inTok: +us.inputTextTokens || 0, outTok: +us.completionTokens || 0, model: model.split('/')[0] };
 }
 async function aiCount(u, ip) {
   const d = mskDay();
@@ -206,15 +213,13 @@ const routes = {
       let last;
       for (let attempt = 0; attempt < 2; attempt++) {
         const sys = PROMPTS.game(v) + (attempt ? ' ВАЖНО: прошлый ответ был не в формате. Верни только один JSON-объект с полем items, без текста до и после.' : '');
-        const r = await gpt(sys, msgs, { temperature: attempt ? 0.1 : 0.3, maxTokens: 2000 });
-        await db.incr('stand_kv', { k: `aitok:${d}` }, 'n', r.tokens);
+        const r = await gptCounted(sys, msgs, { temperature: attempt ? 0.1 : 0.3, maxTokens: 2000 });
         try { const items = parseGame(r.text, v); if (items.length >= 3) return { items, left: AI_PER_USER_DAY - mine, attempts: attempt + 1 }; last = 'few items ' + items.length; } catch (e) { last = e.message; }
         console.error('game parse failed', attempt + 1, last, r.text.slice(0, 300));
       }
       throw Object.assign(new Error('ИИ ответил не в том формате два раза подряд. Нажмите «Собрать игру» ещё раз.'), { code: 422 });
     }
-    const r = await gpt(PROMPTS[mode](v), msgs, { temperature: 0.6, maxTokens: 600 });
-    await db.incr('stand_kv', { k: `aitok:${d}` }, 'n', r.tokens);
+    const r = await gptCounted(PROMPTS[mode](v), msgs, { temperature: 0.6, maxTokens: 600 });
     return { text: r.text, left: AI_PER_USER_DAY - mine };
   },
   'GET /api/dashboard': async (req, b, u) => {
@@ -228,7 +233,8 @@ const routes = {
 const { gameRoutes, gameProfiles, gameImage } = await import('./game.mjs');
 const SLIDES = (() => { try { return JSON.parse(readFileSync(new URL('./game-slides/slides.json', import.meta.url), 'utf8')); } catch { return {}; } })();
 await initDB();
-const gptCounted = async (...a) => { const r = await gpt(...a); await db.incr('stand_kv', { k: `aitok:${mskDay()}` }, 'n', r.tokens); return r; };
+const gptCounted = async (...a) => { const r = await gpt(...a); const d = mskDay(); await db.incr('stand_kv', { k: `aitok:${d}` }, 'n', r.tokens);
+  await db.incr('stand_kv', { k: `aitokin:${r.model}:${d}` }, 'n', r.inTok); await db.incr('stand_kv', { k: `aitokout:${r.model}:${d}` }, 'n', r.outTok); return r; };
 const speech = createSpeech({ iamToken, folder: FOLDER });
 Object.assign(routes, gameRoutes({ db, gpt: gptCounted, clip, extractJson, speech, VOICE_RATE, VOICE_MAX_S, aiExempt, aiQuota: async (u, ip) => AI_PER_USER_DAY - (await aiCount(u, ip)).mine }));
 http.createServer(async (req, res) => {
