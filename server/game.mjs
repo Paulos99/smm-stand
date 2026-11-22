@@ -133,7 +133,7 @@ export function gameRoutes({ db, gpt, clip, aiQuota, extractJson, speech, VOICE_
   const judgeBrief = async (it, msgs) => {
     const ids = it.topics.map(t => t.id); if (!msgs?.length) return [];
     const dlg = msgs.slice(-28).map(m => `${m.role === 'user' ? 'Специалист' : 'Клиент'}: ${m.text}`).join('\n');
-    try { const j = await askJson(JUDGE(it), [{ role: 'user', text: dlg }], { temperature: 0, maxTokens: 250 }, j => j && Array.isArray(j.covered)); return j ? j.covered.map(String).filter(c => ids.includes(c)) : []; } catch { return []; }
+    try { const j = await askJson(JUDGE(it), [{ role: 'user', text: dlg }], { temperature: 0, maxTokens: 250 }, j => j && (Array.isArray(j.covered) || Array.isArray(j.items))); return j ? (j.covered || j.items).map(String).filter(c => ids.includes(c)) : []; } catch { return []; }
   };
   const askJson = async (system, msgs, opts, ok) => { for (let a = 0; a < 2; a++) { const r = await gpt(system + (a ? ' ВАЖНО: ответь только JSON-объектом.' : ''), msgs, { ...opts, temperature: a ? 0.1 : opts.temperature }); try { const j = extractJson(r.text); if (ok(j)) return j; } catch {} } return null; };
   const voiceLimit = async (u, kind) => { const d = new Date(Date.now() + 3 * 3600e3).toISOString().slice(0, 10);
@@ -431,7 +431,8 @@ export function gameRoutes({ db, gpt, clip, aiQuota, extractJson, speech, VOICE_
       if (ideas.length < (it.min || 5)) throw err(`Нужно ${it.min || 5} идей, сейчас ${ideas.length}`);
       if ((s.tries || 0) >= 3) throw err('Попыток в этом заходе больше нет: завершите задание');
       const left = await aiQuota(u, ip);
-      const j = await askJson(STORM(it), [{ role: 'user', text: ideas.map((x, i) => `${i + 1}. ${x}`).join('\n') }], { temperature: 0.2, maxTokens: 500 }, j => Array.isArray(j?.ideas));
+      const j = await askJson(STORM(it), [{ role: 'user', text: ideas.map((x, i) => `${i + 1}. ${x}`).join('\n') }], { temperature: 0.2, maxTokens: 500 }, j => Array.isArray(j?.ideas) || Array.isArray(j?.items)); // the model often answers with a bare array
+      if (j && !j.ideas) j.ideas = j.items;
       if (!j) throw err('ИИ сейчас не ответил, попробуйте ещё раз', 502);
       const marks = ideas.map((t, i) => ({ t, ok: !!j.ideas[i]?.ok, fresh: !!j.ideas[i]?.ok && !!j.ideas[i]?.fresh, note: clip(String(j.ideas[i]?.note || ''), 120) }));
       const good = marks.filter(m => m.ok).length, fresh = marks.filter(m => m.fresh).length;

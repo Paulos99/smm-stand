@@ -91,8 +91,10 @@ async function iamToken() {
 async function gpt(system, messages, { temperature = 0.6, maxTokens = 700 } = {}) {
   const body = { modelUri: `gpt://${FOLDER}/${MODEL}`, completionOptions: { stream: false, temperature, maxTokens: String(maxTokens) },
     messages: [{ role: 'system', text: system }, ...messages.map(m => ({ role: m.role === 'assistant' ? 'assistant' : 'user', text: clip(m.text, 3000) }))] };
-  const r = await fetch('https://llm.api.cloud.yandex.net/foundationModels/v1/completion', { method: 'POST', headers: { authorization: 'Bearer ' + await iamToken(), 'x-folder-id': FOLDER, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(25000) });
-  const j = await r.json(); if (!r.ok) throw Object.assign(new Error('ai ' + r.status + ' ' + JSON.stringify(j).slice(0, 200)), { code: 502 });
+  let r, j; // network errors, timeouts and non-JSON answers are «AI did not answer» (502), never a bare 500
+  try { r = await fetch('https://llm.api.cloud.yandex.net/foundationModels/v1/completion', { method: 'POST', headers: { authorization: 'Bearer ' + await iamToken(), 'x-folder-id': FOLDER, 'content-type': 'application/json' }, body: JSON.stringify(body), signal: AbortSignal.timeout(25000) }); j = await r.json(); }
+  catch (e) { throw Object.assign(new Error('ai net ' + (e.name || '') + ' ' + String(e.message || '').slice(0, 120)), { code: 502 }); }
+  if (!r.ok || !j?.result?.alternatives?.[0]) throw Object.assign(new Error('ai ' + r.status + ' ' + JSON.stringify(j).slice(0, 200)), { code: 502 });
   return { text: j.result.alternatives[0].message.text, tokens: +j.result.usage.totalTokens || 0 };
 }
 async function aiCount(u, ip) {
@@ -252,5 +254,5 @@ http.createServer(async (req, res) => {
     if (!['/api/health', '/api/login', '/api/guest', '/api/school-login'].includes(path)) { u = await auth(req); if (!u) return send(res, 401, { error: 'Войдите снова' }, origin); }
     const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0];
     send(res, 200, await fn(req, body, u, res, ip), origin);
-  } catch (e) { const code = e.code >= 400 && e.code < 600 ? e.code : 500; if (code >= 500) console.error(e); send(res, code, { error: code >= 500 && !/^ai/.test(e.message) ? 'Ошибка сервера' : (code === 502 ? 'ИИ сейчас не ответил, попробуйте ещё раз' : e.message) }, origin); }
+  } catch (e) { const code = e.code >= 400 && e.code < 600 ? e.code : 500; if (code >= 500) console.error(e); send(res, code, { error: code >= 500 && code !== 502 && !/^ai/.test(e.message) ? 'Ошибка сервера' : (code === 502 ? 'ИИ сейчас не ответил, попробуйте ещё раз' : e.message) }, origin); }
 }).listen(PORT, () => console.log('stand api on', PORT));
