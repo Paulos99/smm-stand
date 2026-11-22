@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { createSpeech, VOICE_RATE, VOICE_MAX_S } from './speech.mjs';
+import { FILES, FILE_CHUNK, fileSig } from './game.mjs';
 const { parseGame, extractJson } = await import(existsSync(new URL('./game-parse.mjs', import.meta.url)) ? './game-parse.mjs' : '../web/js/formats/_game-parse.js');
 const CONTENT = JSON.parse(readFileSync(new URL('./content/content.json', import.meta.url)));
 CONTENT.lectures = JSON.parse(readFileSync(new URL('./content/lectures.json', import.meta.url)));
@@ -238,6 +239,21 @@ http.createServer(async (req, res) => {
     const im = await gameImage(db, path).catch(() => null);
     if (!im) { res.writeHead(404, { 'cache-control': 'no-store' }); return res.end(); }
     res.writeHead(200, { 'content-type': im.type, 'content-length': im.buf.length, 'cache-control': 'public, max-age=86400', 'x-content-type-options': 'nosniff', 'access-control-allow-origin': '*' }); return res.end(im.buf);
+  }
+  if (req.method === 'GET' && path.startsWith('/api/game/f/')) { // lesson files: link signed for a signed-in player, valid FILE_TTL
+    const m = path.match(/^\/api\/game\/f\/([1-6])\/([a-z0-9]{1,14})\/(t|p(\d{1,3})|d(\d{1,2}))$/); const q = new URL(req.url, 'http://x').searchParams;
+    const f = m && FILES[m[1]]?.files.find(x => x.id === m[2]); const e = +q.get('e') || 0; const sig = String(q.get('s') || '');
+    if (!f) return send(res, 404, { error: 'Файл не найден' }, origin);
+    const good = fileSig(m[1], m[2], e); if (e < Date.now() / 1000 || sig.length !== good.length || !crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(good))) return send(res, 403, { error: 'Ссылка устарела, откройте брифинг заново' }, origin);
+    let buf, type = 'image/webp', extra = {};
+    try {
+      if (m[3] === 't') buf = await readFile(new URL(`./game-files/${m[1]}/${m[2]}/t.webp`, import.meta.url));
+      else if (m[4]) { const n = +m[4]; if (n < 1 || n > f.pages) throw 0; buf = await readFile(new URL(f.slides ? `./game-slides/${m[1]}/${String(n).padStart(2, '0')}.webp` : `./game-files/${m[1]}/${m[2]}/${String(n).padStart(2, '0')}.webp`, import.meta.url)); }
+      else { const k = +m[5]; if (k * FILE_CHUNK >= f.bytes) throw 0; const all = await readFile(new URL(`./game-files/${m[1]}/${m[2]}.${f.format.toLowerCase()}`, import.meta.url)); buf = all.subarray(k * FILE_CHUNK, (k + 1) * FILE_CHUNK); type = 'application/octet-stream'; extra = { 'x-total': f.bytes }; }
+    } catch { return send(res, 404, { error: 'Файл не найден' }, origin); }
+    const h = { 'content-type': type, 'content-length': buf.length, 'cache-control': 'private, max-age=3600', 'x-content-type-options': 'nosniff', vary: 'Origin', ...extra };
+    if (origin) Object.assign(h, { 'access-control-allow-origin': origin, 'access-control-expose-headers': 'x-total' });
+    res.writeHead(200, h); return res.end(buf);
   }
   if (req.method === 'GET' && path.startsWith('/api/game/slide/')) { // lesson slides: paid content, signed-in players only
     if (origin && !ORIGINS.includes(origin)) return send(res, 403, { error: 'origin' }, origin);

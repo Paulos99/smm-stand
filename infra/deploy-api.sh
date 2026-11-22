@@ -10,6 +10,7 @@ mkdir -p /tmp/stand-layer/stand/game-content && cp ../server/game-content/*.js .
 cp ../web/js/formats/_game-parse.js /tmp/stand-layer/stand/game-parse.mjs
 cp ../server/content/*.json /tmp/stand-layer/stand/content/
 mkdir -p /tmp/stand-layer/stand/game-slides && cp -r ../server/game-slides/. /tmp/stand-layer/stand/game-slides/ # lesson slides (paid content, served only to signed-in players)
+mkdir -p /tmp/stand-layer/stand/game-files && cp -r ../server/game-files/. /tmp/stand-layer/stand/game-files/ # lesson files (paid content, signed links for signed-in players only)
 tar -C /tmp/stand-layer -cf /tmp/stand-layer.tar stand
 $CRANE append -b node:22-slim -f /tmp/stand-layer.tar -t $TAG.base >/dev/null
 $CRANE mutate $TAG.base --workdir /stand --entrypoint node --cmd server.mjs -t $TAG >/dev/null

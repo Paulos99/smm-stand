@@ -1,7 +1,7 @@
 import { voiceFor } from './speech.mjs';
 // «ШТАБ. Операция СММ»: server-authoritative game state (stars, XP, ranks, streak, badges) + AI client for the brief step.
 import { existsSync, readFileSync } from 'node:fs';
-import { createHash, randomBytes } from 'node:crypto';
+import { createHash, createHmac, randomBytes } from 'node:crypto';
 // content with answers lives only on the server (game-content/), the client gets a step only when it is unlocked
 const gradeUrl = existsSync(new URL('./game-content/grade.js', import.meta.url)) ? './game-content/grade.js' : '../web/game/content/grade.js';
 const { gradeStep, itemErrors } = await import(gradeUrl);
@@ -20,6 +20,13 @@ export const SHOP = [
 const SESSION_TYPES = ['brief', 'field', 'storm'];
 // theory before practice: lecture text + file list per operation (paid content, served only to signed-in players, never in the public repo)
 const SLIDES = (() => { try { return JSON.parse(readFileSync(new URL('./game-slides/slides.json', import.meta.url), 'utf8')); } catch { return {}; } })();
+// lesson files (paid content: shipped only inside the API image, never in the public repo); handed out as short-lived signed links
+export const FILES = (() => { try { return JSON.parse(readFileSync(new URL('./game-files/manifest.json', import.meta.url), 'utf8')); } catch { return {}; } })();
+export const FILE_CHUNK = 2000000, FILE_TTL = 3600;
+const fileKey = () => createHash('sha256').update('files:' + (process.env.AWS_SECRET_ACCESS_KEY || process.env.FILES_KEY || 'dev')).digest();
+export const fileSig = (op, id, e) => createHmac('sha256', fileKey()).update(`${op}/${id}/${e}`).digest('base64url').slice(0, 32);
+const fileMats = op => { const m = FILES[op]; if (!m) return null; const e = Math.floor(Date.now() / 1000) + FILE_TTL;
+  return { files: m.files.map(f => ({ id: f.id, title: f.title, format: f.format, bytes: f.bytes, name: f.name, kind: f.kind, pages: f.pages, w: f.w, h: f.h, chunks: Math.ceil(f.bytes / FILE_CHUNK), e, s: fileSig(op, f.id, e) })), missing: m.missing, exp: e }; };
 const LECTURES = (() => { try { return JSON.parse(readFileSync(new URL('./game-content/lectures.json', import.meta.url), 'utf8')); } catch { return {}; } })();
 const BRIEF_XP = 15, SCHOOL_URL = 'https://smmorbita.ru/';
 const TRAIN_TYPES = ['quiz', 'swipe', 'vs', 'cloze', 'pairs', 'tone', 'sort', 'blocks'];
@@ -235,7 +242,7 @@ export function gameRoutes({ db, gpt, clip, aiQuota, aiExempt = () => false, ext
     'GET /api/game/lecture': async (req, body, u) => {
       const op = +new URL(req.url, 'http://x').searchParams.get('op') | 0; const L = LECTURES[op]; if (!L) throw err('Брифинг этой операции ещё готовится', 404);
       const p = await load(u); if (!opOpen(p, op)) throw err('Операция пока закрыта', 403);
-      return { ...L, done: briefed(p, op), xp: BRIEF_XP, school: SCHOOL_URL, slides: SLIDES[op] ? { n: SLIDES[op].length, w: SLIDES[op][0][0], h: SLIDES[op][0][1] } : null };
+      return { ...L, done: briefed(p, op), xp: BRIEF_XP, school: SCHOOL_URL, slides: SLIDES[op] ? { n: SLIDES[op].length, w: SLIDES[op][0][0], h: SLIDES[op][0][1] } : null, mats: fileMats(op) };
     },
     'POST /api/game/celebrated': async (req, body, u) => { // the operation finale was shown; stored apart from progress, played once
       const p = await load(u); const ops = [].concat(body.ops ?? body.op).map(n => +n | 0).filter(n => n >= 1 && n <= 6 && opDone(p, n));
