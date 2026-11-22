@@ -1,0 +1,14 @@
+openapi: 3.0.0
+info: { title: smm-stand-gw, version: 1.0.0 }
+paths:
+  /{proxy+}:
+    x-yc-apigateway-any-method:
+      parameters:
+        - name: proxy
+          in: path
+          required: true
+          schema: { type: string }
+      x-yc-apigateway-integration:
+        type: serverless_containers
+        container_id: bba7j9k2vmr6atr1f805
+        service_account_id: ajetdut1gi6q8k82ksfi
