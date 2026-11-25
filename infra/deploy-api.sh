@@ -21,6 +21,6 @@ echo "rollback=$PREV"
 y serverless container revision deploy --container-id $CT --image $TAG --service-account-id $SA --memory 256MB --cores 1 --core-fraction 20 --concurrency 4 --execution-timeout 75s \
   --secret id=$LB,version-id=$VER,key=AWS_ACCESS_KEY_ID,environment-variable=AWS_ACCESS_KEY_ID \
   --secret id=$LB,version-id=$VER,key=AWS_SECRET_ACCESS_KEY,environment-variable=AWS_SECRET_ACCESS_KEY \
-  --environment "YDB_DOCAPI_ENDPOINT=$DOC,YC_FOLDER_ID=$F,GPT_MODEL=aliceai-llm-flash/latest,GPT_FALLBACK=yandexgpt-lite/latest,AI_PER_USER_DAY=40,AI_GLOBAL_DAY=2000,ALLOWED_ORIGINS=https://paulos99.github.io;http://127.0.0.1:9362,GAME_HANDOFF_PUB=$PUB" --format json | python3 -c 'import sys,json;d=json.load(sys.stdin);print("rev",d["id"],d["status"])'
+  --environment "YDB_DOCAPI_ENDPOINT=$DOC,YC_FOLDER_ID=$F,GPT_MODEL=aliceai-llm-flash/latest,GPT_FALLBACK=yandexgpt-lite/latest,AI_PER_USER_DAY=40,AI_GLOBAL_DAY=2000,ALLOWED_ORIGINS=https://paulos99.github.io;https://game.smmorbita.ru;http://127.0.0.1:9362,GAME_HANDOFF_PUB=$PUB" --format json | python3 -c 'import sys,json;d=json.load(sys.stdin);print("rev",d["id"],d["status"])'
 y serverless container allow-unauthenticated-invoke --id $CT >/dev/null 2>&1 || true
 y serverless container get --id $CT --format json | python3 -c 'import sys,json;print("URL",json.load(sys.stdin)["url"])'
