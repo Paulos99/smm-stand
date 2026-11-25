@@ -1,8 +1,12 @@
 #!/usr/bin/env bash
-# Static game on Yandex Cloud: bucket smm-game-web-b1gibd -> API Gateway smm-game-web-gw (game.smmorbita.ru, cert smm-game-cert); /api/* -> game container
-set -euo pipefail; Y="yc --profile smm"; B=smm-game-web-b1gibd; W=/workspace/smm-stand/web
+# Static game: bucket website game.smmorbita.ru (public read, HTTPS cert smm-game-cert, CNAME game -> game.smmorbita.ru.website.yandexcloud.net). The API gateway part below is an unused alternative (domain quota is full): smm-game-web-gw (game.smmorbita.ru, cert smm-game-cert); /api/* -> game container
+set -euo pipefail; Y="yc --profile smm"; B=${B:-game.smmorbita.ru}; W=/workspace/smm-stand/web
 for t in "js:text/javascript; charset=utf-8" "mjs:text/javascript; charset=utf-8" "css:text/css; charset=utf-8" "html:text/html; charset=utf-8" "json:application/json" "webmanifest:application/manifest+json" "png:image/png" "webp:image/webp" "svg:image/svg+xml" "jpg:image/jpeg" "woff2:font/woff2" "woff:font/woff" "ttf:font/ttf" "mp3:audio/mpeg" "ico:image/x-icon"; do
   e=${t%%:*}; ct=${t#*:}; $Y storage s3 cp --recursive --only-show-errors --no-guess-mime-type --content-type "$ct" --cache-control "no-cache" --exclude "*" --include "*.$e" --exclude ".git/*" "$W/" "s3://$B/"; done
+# root: redirect to the game, keeping #pass=
+printf '<!doctype html><meta charset="utf-8"><title>ШТАБ</title><script>location.replace("/game/"+location.search+location.hash)</script><a href="/game/">Открыть игру</a>' > /tmp/game-root.html
+$Y storage s3 cp --only-show-errors --no-guess-mime-type --content-type "text/html; charset=utf-8" --cache-control "no-cache" /tmp/game-root.html "s3://$B/index.html"
+[ "${GW:-0}" = 1 ] || exit 0
 cat > /tmp/game-gw.yaml <<G
 openapi: 3.0.0
 info: { title: smm-game-web-gw, version: 1.0.0 }
